@@ -34,7 +34,8 @@ BGM_VOLUME = 0.10
 
 LENGTHS = {15: {"label": "약 15분 (5장)", "chapters": 5}, 20: {"label": "약 20분 (6장)", "chapters": 6},
            25: {"label": "약 25분 (6장)", "chapters": 6}}
-DEFAULT_MIN = 25          # 2026-11-23: 4분을 넘긴 시청자 30%가 끝까지 봄 → 길이를 늘리면 그대로 시청 시간 (본편 16분 → 25분)
+DEFAULT_MIN = 20          # 2026-12-03 작가: 25분 → 20분 (낭독 비용을 줄여 매일 올리기 위해). 2026-11-23 에는 16분 → 25분이었다
+SHORT_SEC = 35            # 2026-12-03 작가: 쇼츠 60초 → 35초 시험 (3대목: 빼앗는 한마디 → 숨은 카드 → 마지막 한마디)
 WRITE_BOOST = 1.2         # 작가가 목표 글자 수보다 15~20% 짧게 써서 '20분'이 실제 16분이 됨 → 목표를 그만큼 올린다
 
 # 일본 시니어 연애·인생 검색 씨앗 — 자동완성으로 실제 검색어를 모은다
@@ -3090,6 +3091,20 @@ JSONだけを出力: {"parts": [{"role": "blow", "chapter": 章番号, "excerpt"
 "pin_comment": "投稿者が固定するコメント（日本語40字以内、50〜70代の視聴者が自分の経験を書きたくなる問いかけ。例: あなたなら、この印鑑を渡しますか？）"}"""
 
 
+ALLIN35_SYSTEM = """あなたは朗読ドラマの35秒ショートの編集者です。1本の本編につきショートは1本。その35秒だけで一つの話として完結していること。
+本編の全文から短い3か所をそのまま抜き出し、つなげて、35秒で始まりから終わりまで聴ける一話にします。
+① blow: 主人公が受ける一撃の台詞。最初の1秒。初めて聞く人が、誰が・誰に・何を奪おう／見下そうとしているか分かる一文から始める。""" + \
+"""最初の一文（＝画面上部の台詞）は、相手が主人公から何かを取ろうとする・断る・見下す一言にする（お金・通帳・名義・家・店・役目・名前）。病気・障害・認知症・見た目をあざける言葉、名前を確かめるだけの挨拶は使わない。
+② reveal: 主人公の隠し玉（正体・持ち分・経歴・記録）が明かされ、相手の顔色が変わる瞬間。
+③ last: 結末で主人公が言う品のある一言。勝ち誇らない。聴き終えて胸がすっとする。
+つないだときに説明なしで話が通じること（①で誰が何を争っているか、②③で決着が分かる）。途中で切れた文・指示語で始まる文は選ばない。
+各か所は本文から一字も変えずに1〜2文（台詞だけにせず、話し手が分かる地の文を少し含めてよい。年数〈〜年前・〜年間〉の入った文は避ける）。3か所の合計は空白を除いて110〜150字（朗読は1秒に約4.6字。160字を超えると35秒を超える）。設計に short_lines・hidden_card があればそれを含む文を優先する。
+JSONだけを出力: {"parts": [{"role": "blow", "chapter": 章番号, "excerpt": "本文そのまま"}, {"role": "reveal", ...}, {"role": "last", ...}],
+"hook_line": "①の台詞を「」付きで14字以内に縮めたもの（人が口にした言葉だけ。「〜ない」で終えない。年数を入れない）", "face_en": "①を聞いた瞬間の主人公（50代の女性）の顔を英語で一文。表情は一つだけ断定",
+"shorts_title": "台詞「」を先頭に、金額・回数・年齢のどれかを入れた30字以内の題（年数は使わない）",
+"pin_comment": "投稿者が固定するコメント（日本語40字以内、50〜70代の視聴者が自分の経験を書きたくなる問いかけ）"}"""
+
+
 def _complete_short(job, state, keys, folder: str, mode: str = "complete"):
     """한 편 안에서 완결되는 60초 쇼츠의 재료: 본편 낭독 세 군데를 잘라 잇는다 (크레딧 0). 못 만들면 None."""
     chs = state["chapters"]
@@ -3105,19 +3120,22 @@ def _complete_short(job, state, keys, folder: str, mode: str = "complete"):
         if any(used) or t0.get("hook_line"):
             hint += ("\n[1本目のショートで使った所（同じ文・同じ台詞から始めない。別の場面と別の台詞で一話にする）]\n"
                      + json.dumps({"hook_line": t0.get("hook_line", ""), "excerpts": used}, ensure_ascii=False))
-    pick = _json_call(keys.get("ANTHROPIC_API_KEY", ""), ALLIN_SYSTEM if mode == "allin" else COMPLETE_SYSTEM,
-                      f"[設計 short_lines]\n{hint}\n\n{full}", max_tokens=2000)
+    short35 = mode == "allin" and SHORT_SEC <= 40
+    SYS = (ALLIN35_SYSTEM if short35 else ALLIN_SYSTEM) if mode == "allin" else COMPLETE_SYSTEM
+    lim = SHORT_SEC + 5.0 if short35 else 62.0            # 이어 붙인 소리의 상한 (35초 시험이면 40초)
+    lo, hi = (80, 160) if short35 else (130, 240)
+    pick = _json_call(keys.get("ANTHROPIC_API_KEY", ""), SYS, f"[設計 short_lines]\n{hint}\n\n{full}", max_tokens=2000)
     def _plen(pk):
         return sum(_n(x.get("excerpt") or "") for x in (pk.get("parts") or []) if isinstance(x, dict))
-    if mode == "allin" and 0 < _plen(pick) < 130:
+    if mode == "allin" and 0 < _plen(pick) < lo:
         # 2026-11-18『七日分の段ボール』: 네 군데가 대사 한 줄씩(합계 95자·33초)이라 누가 누구에게 하는 말인지 알기 어려웠다 → 한 번 더 받는다
         try:
-            again = _json_call(keys.get("ANTHROPIC_API_KEY", ""), ALLIN_SYSTEM,
+            again = _json_call(keys.get("ANTHROPIC_API_KEY", ""), SYS,
                                f"[設計 short_lines]\n{hint}\n\n{full}\n\n[やり直し] 前回の抜き出しは合計{_plen(pick)}字で短すぎ、"
-                               "台詞だけが並んで誰が誰に言っているのか分からなかった。同じ4か所を軸に、各か所へその台詞の直前か直後の地の文を一文足し"
-                               "（話し手・相手・場の様子が分かる文）、合計170〜230字にする（240字を超えない）。前回: "
+                               "台詞だけが並んで誰が誰に言っているのか分からなかった。同じか所を軸に、各か所へその台詞の直前か直後の地の文を一文足し"
+                               f"（話し手・相手・場の様子が分かる文）、合計{'110〜150' if short35 else '170〜230'}字にする（{hi}字を超えない）。前回: "
                                + json.dumps(pick.get("parts"), ensure_ascii=False), max_tokens=2000)
-            if 150 <= _plen(again) <= 250:
+            if lo + 20 <= _plen(again) <= hi + 10:
                 pick = again
         except Exception as e:
             print(f"[rodoku] 올인원 쇼츠 길이 보강 실패: {e}", flush=True)
@@ -3137,7 +3155,7 @@ def _complete_short(job, state, keys, folder: str, mode: str = "complete"):
 
     def _build(pk):
         """대목들을 본편 낭독에서 잘라 잇는다. (segs, 오류 문구) — 2026-11-18: 실패 이유를 하나로 뭉뚱그리지 않고 따로 남긴다."""
-        parts = [x for x in (pk.get("parts") or []) if isinstance(x, dict) and (x.get("excerpt") or "").strip()][:4 if mode == "allin" else 3]
+        parts = [x for x in (pk.get("parts") or []) if isinstance(x, dict) and (x.get("excerpt") or "").strip()][:(3 if short35 else 4) if mode == "allin" else 3]
         if len(parts) < 3:
             return None, f"대목을 {len(parts)}곳만 받음(3곳 이상 필요)"
         segs = []
@@ -3167,20 +3185,20 @@ def _complete_short(job, state, keys, folder: str, mode: str = "complete"):
 
     segs, err = _build(pick)
     for _ in range(2):                                   # 길거나 못 찾으면 줄여서 / 고쳐서 다시 받는다 (최대 2번)
-        if segs and hz.duration(au) <= 62:
+        if segs and hz.duration(au) <= lim:
             break
         dur = hz.duration(au) if segs else 0
         if segs:
             chars = max(_plen(pick), 1)
-            target = int(chars * 56 / dur)
-            err = f"이어 붙인 소리가 {dur:.0f}초로 62초를 넘음({chars}자)"
-            ask = (f"[やり直し] 前回の抜き出しは合計{chars}字で、つなぐと{dur:.0f}秒になり60秒を超えた。同じ4つの役割のまま、"
+            target = int(chars * (lim - 6) / dur)
+            err = f"이어 붙인 소리가 {dur:.0f}초로 {lim:.0f}초를 넘음({chars}자)"
+            ask = (f"[やり直し] 前回の抜き出しは合計{chars}字で、つなぐと{dur:.0f}秒になり{lim - 2:.0f}秒を超えた。同じ役割のまま、"
                    f"各か所を本文の一文だけにするなどして合計{target}字以内に縮める（本文から一字も変えない）。前回: ")
         else:
             ask = f"[やり直し] 前回の抜き出しは使えなかった（{err}）。各か所は本文の文をそのまま、句読点まで一字も変えずに写す。前回: "
         print(f"[rodoku] 올인원 쇼츠 다시 받기: {err}", flush=True)
         try:
-            again = _json_call(keys.get("ANTHROPIC_API_KEY", ""), ALLIN_SYSTEM if mode == "allin" else COMPLETE_SYSTEM,
+            again = _json_call(keys.get("ANTHROPIC_API_KEY", ""), SYS,
                                f"[設計 short_lines]\n{hint}\n\n{full}\n\n{ask}" + json.dumps(pick.get("parts"), ensure_ascii=False),
                                max_tokens=2000)
         except Exception as e:
@@ -3191,9 +3209,9 @@ def _complete_short(job, state, keys, folder: str, mode: str = "complete"):
                 again[k] = pick[k]
         pick = again
         segs, err = _build(pick)
-    if not segs or hz.duration(au) > 62:
+    if not segs or hz.duration(au) > lim:
         if segs:
-            err = f"줄여 다시 받아도 {hz.duration(au):.0f}초로 62초를 넘음"
+            err = f"줄여 다시 받아도 {hz.duration(au):.0f}초로 {lim:.0f}초를 넘음"
         state["allin_error"] = err
         print(f"[rodoku] 완결형 쇼츠 실패 → 예고형: {err}", flush=True)
         return None
