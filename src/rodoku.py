@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 
 from src import hasira as hz
@@ -1592,6 +1593,50 @@ def purge_cloud(keys: dict, pid: str) -> int:
     return n
 
 
+# 2026-12-11: 메모리 한도 초과로 앱이 막힘 → 무거운 ffmpeg 합성(본편·쇼츠)은 앱 전체에서 한 번에 하나만.
+# 다른 편이 합성 중이면 끝날 때까지 기다린다 (코드를 다시 읽어도 같은 자물쇠를 쓰게 builtins 에 둔다).
+_HEAVY = __import__("builtins").__dict__.setdefault("_MSE_RODOKU_HEAVY", threading.Semaphore(1))
+
+
+class _heavy:
+    def __init__(self, job, what):
+        self.job, self.what = job, what
+
+    def __enter__(self):
+        if not _HEAVY.acquire(blocking=False):
+            self.job["msg"] = f"다른 편의 합성이 끝나길 기다리는 중 ({self.what}) — 메모리 한도 때문에 합성은 한 번에 하나씩"
+            _HEAVY.acquire()
+        return self
+
+    def __exit__(self, *a):
+        _HEAVY.release()
+        return False
+
+
+def cleanup_local(state: dict) -> int:
+    """완성되어 R2 에 올라간 편의 서버 쪽 작업 파일(화면 루프·조각 영상·배역 낭독 조각·본편 원본)을 지운다.
+    화면은 R2 링크로 보여 주므로 지워도 된다. 2026-12-11 메모리 한도 초과 대책 (쌓인 파일이 캐시로 메모리를 잡음)."""
+    import shutil
+    n = 0
+    if state.get("stage") != "done":
+        return 0
+    base = os.path.join(state.get("project_dir", "projects/tmp"), "rodoku")
+    for sub in ("work", "cast"):
+        d = os.path.join(base, sub)
+        if os.path.isdir(d):
+            shutil.rmtree(d, ignore_errors=True)
+            n += 1
+    fin = state.get("final") or {}
+    if fin.get("r2_key") and hz.usable(fin.get("local", "")):
+        try:
+            os.remove(fin["local"])
+            fin["local"] = ""
+            n += 1
+        except OSError:
+            pass
+    return n
+
+
 def _rss_mb() -> int:
     try:
         with open("/proc/self/status") as f:
@@ -1626,6 +1671,12 @@ def auto_resume(manager, keys: dict) -> list:
                     local[st_["project_id"]] = st_
                 except Exception:
                     pass
+        for st_ in local.values():               # 완성된 편의 남은 작업 파일 정리 (서버 재시작 때 한 번)
+            try:
+                if cleanup_local(st_):
+                    manager.save_state(st_)
+            except Exception:
+                pass
         cands = dict(local)
         for pid, row in cloud_index(keys).items():
             if pid not in cands and row.get("stage") not in ("done", ""):
@@ -1640,7 +1691,9 @@ def auto_resume(manager, keys: dict) -> list:
                 continue
             if st_.get("mode") != "rodoku" or st_.get("stage") in ("done", "abandoned", None, "") or st_.get("user_stopped"):
                 continue
-            if hz.is_running(pid) or int(st_.get("auto_resumed", 0)) >= AUTO_RESUME_MAX:
+            # 합성 중 메모리 초과로 서버가 죽었다면 자동 재시작은 한 번만 (계속 죽고 다시 켜지는 것 방지 · 2026-12-11)
+            lim = 1 if st_.get("stage") in ("render", "trailer") else AUTO_RESUME_MAX
+            if hz.is_running(pid) or int(st_.get("auto_resumed", 0)) >= lim:
                 continue
             ts = st_.get("saved_at") or 0
             if ts and now - ts > AUTO_RESUME_HOURS * 3600:
@@ -1960,7 +2013,8 @@ def _worker(job, state, keys, save_fn, made_titles):
     # ⑥ 합성
     if not hz.usable((state.get("final") or {}).get("local", "")) and not (state.get("final") or {}).get("r2_key"):
         _stage(job, state, save_fn, "render", 7, "화면 루프 만드는 중")
-        _render(job, state, keys, save_fn)
+        with _heavy(job, "본편"):
+            _render(job, state, keys, save_fn)
 
     # ⑦ 예고 쇼츠 3개 (장면을 바꿔서) + 각각 표지
     n_shorts = max(1, min(int(state.get("n_shorts", DEFAULT_SHORTS)), N_SHORTS))
@@ -1971,7 +2025,8 @@ def _worker(job, state, keys, save_fn, made_titles):
         if not hz.usable(get().get("local", "")) and not get().get("r2_key"):
             _stage(job, state, save_fn, "trailer", 8, f"예고 쇼츠 {slot + 1}/{n_shorts} 만드는 중")
             try:
-                _trailer(job, state, keys, slot)
+                with _heavy(job, "쇼츠"):
+                    _trailer(job, state, keys, slot)
             except Exception as e:
                 err = {"error": f"{type(e).__name__}: {e}"[:300]}
                 if slot == 0:
@@ -1998,6 +2053,10 @@ def _worker(job, state, keys, save_fn, made_titles):
     _pack(state, keys)
     state["stage"] = "done"
     state["status"] = "완성"
+    try:
+        print(f"[rodoku] 완성 → 서버 작업 파일 정리 {cleanup_local(state)}곳 · 메모리 {_rss_mb()}MB", flush=True)
+    except Exception as e:
+        print(f"[rodoku] 작업 파일 정리 실패(무시): {e}", flush=True)
     hz._save(save_fn, state)
     fin = state["final"]
     job["msg"], job["pct"] = f"완성 — {hz.fmt_time(fin['seconds'], True)} · {fin['bytes'] / 1e6:.0f}MB", 1.0
@@ -3788,7 +3847,8 @@ def _extra_short_worker(job, state, keys, save_fn):
     if slot is None:
         raise RuntimeError(f"이 편의 쇼츠는 이미 {N_SHORTS}개입니다.")
     job["msg"] = f"쇼츠 {slot + 1} 만드는 중 (다른 장면에서)"
-    _trailer(job, state, keys, slot)
+    with _heavy(job, "쇼츠"):
+        _trailer(job, state, keys, slot)
     it = state["trailer"] if slot == 0 else state["trailers"][slot - 1]
     hz._save(save_fn, state)
     job["msg"] = f"쇼츠 {slot + 1} 표지 그리는 중"

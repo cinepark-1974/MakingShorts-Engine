@@ -273,11 +273,24 @@ def _recover(st, manager, api_keys):
                 st.rerun()
 
 
+def _src(keys, item, dest):
+    """화면 미리보기용 주소. R2 에 있으면 서명 링크를 그대로 브라우저에 넘긴다(서버가 파일을 메모리에 올리지 않음).
+    2026-12-11 메모리 한도 초과 → 그림·영상·소리를 서버에서 읽어 보내던 것을 R2 직접 재생으로 바꿈. R2 에 없을 때만 서버 파일."""
+    item = item or {}
+    if item.get("r2_key") and hz._r2_ok(keys):
+        try:
+            from src import r2_store
+            return r2_store.download_link(keys, item["r2_key"])
+        except Exception:
+            pass
+    return item["local"] if hz.usable(item.get("local", "")) else ""
+
+
 def _dl(st, keys, item, label, key, mime, filename=""):
     link = R.link(keys, item, filename)
     if link:
         st.link_button(label + " (R2 · 7일)", link, use_container_width=True)
-    elif hz.usable(item.get("local", "")) and os.path.getsize(item["local"]) < 200_000_000:
+    elif hz.usable(item.get("local", "")) and os.path.getsize(item["local"]) < 40_000_000:   # 큰 영상을 서버 메모리에 통째로 올리지 않게 (R2 링크가 없을 때만 쓰임)
         with open(item["local"], "rb") as f:
             st.download_button(label, f.read(), file_name=filename or os.path.basename(item["local"]), mime=mime, key=key,
                                use_container_width=True)
@@ -412,7 +425,7 @@ def render_project(st, manager, api_keys, show_banner):
             for c in chs:
                 lab = f"第{c['no']}章 「{c.get('title_ja', '')}」 · {c.get('beat_ko', '')}"
                 with st.expander(lab + (f" · {c.get('chars', 0)}자" if c.get("text") else " · 아직")):
-                    img = hz.ensure_local(api_keys, c.get("image") or {}, R.pf(state, f"ch{c['no']:02d}.jpg")) if c.get("image") else ""
+                    img = _src(api_keys, c.get("image") or {}, R.pf(state, f"ch{c['no']:02d}.jpg")) if c.get("image") else ""
                     if img:
                         st.image(img, use_container_width=True)
                         rv = (c.get("image") or {}).get("review") or {}
@@ -424,7 +437,7 @@ def render_project(st, manager, api_keys, show_banner):
                     if mo.get("error"):
                         st.caption(f"움직임 실패 → Ken Burns 로 대신: {mo['error'][:150]}")
                     elif mo.get("local") or mo.get("r2_key"):
-                        mv = hz.ensure_local(api_keys, mo, R.pf(state, f"ch{c['no']:02d}_motion.mp4"))
+                        mv = _src(api_keys, mo, R.pf(state, f"ch{c['no']:02d}_motion.mp4"))
                         if mv:
                             st.video(mv)
                             st.caption("움직임 원본 6초 (합성 때 초당 7.5장으로 줄여 앞뒤로 반복)")
@@ -432,14 +445,15 @@ def render_project(st, manager, api_keys, show_banner):
                     if extra:
                         cols = st.columns(len(extra))
                         for k, (col, sc) in enumerate(zip(cols, extra), start=2):
-                            el = hz.ensure_local(api_keys, sc["image"], R.pf(state, f"ch{c['no']:02d}_s{k}.jpg"))
+                            el = _src(api_keys, sc["image"], R.pf(state, f"ch{c['no']:02d}_s{k}.jpg"))
                             if el:
                                 col.image(el, caption=f"장면 {k}", use_container_width=True)
                     if c.get("text"):
                         st.text(c["text"])
                     au = c.get("audio") or {}
-                    if hz.usable(au.get("local", "")):
-                        st.audio(au["local"])
+                    au_src = _src(api_keys, au, "") if (au.get("local") or au.get("r2_key")) else ""
+                    if au_src:
+                        st.audio(au_src)
                         st.caption(f"낭독 {au.get('seconds', 0)}초 · {au.get('model', '')}")
 
     bgm = state.get("bgm") or {}
@@ -448,7 +462,7 @@ def render_project(st, manager, api_keys, show_banner):
             st.markdown(f"**배경음악 (이 편 전용)** · 第{plan.get('turn_chapter', '?')}章 제목 카드에서 곡이 바뀝니다")
             for kind, lab in (("a", "반전 전"), ("b", "반전 후")):
                 it = bgm.get(kind) or {}
-                loc = hz.ensure_local(api_keys, it, R.pf(state, "music", f"bgm_{kind}.mp3")) if (it.get("local") or it.get("r2_key")) else ""
+                loc = _src(api_keys, it, R.pf(state, "music", f"bgm_{kind}.mp3")) if (it.get("local") or it.get("r2_key")) else ""
                 if loc:
                     st.audio(loc)
                     st.caption(f"{lab} · {it.get('seconds', 0)}초 · {it.get('prompt', '')[:160]}")
@@ -478,7 +492,7 @@ def render_project(st, manager, api_keys, show_banner):
             thumbs = state.get("thumbnails") or ([state["thumbnail"]] if (state.get("thumbnail") or {}).get("local") else [])
 
             def _thumb(t, wide=True):
-                tl = hz.ensure_local(api_keys, t, t.get("local") or R.pf(state, f"thumbnail_{t.get('tag', 'A')}.jpg")) \
+                tl = _src(api_keys, t, t.get("local") or R.pf(state, f"thumbnail_{t.get('tag', 'A')}.jpg")) \
                     if (t.get("local") or t.get("r2_key")) else ""
                 if tl:
                     st.image(tl, caption=f"{t.get('tag', '')} · {t.get('label', '')}", use_container_width=wide)
@@ -512,7 +526,7 @@ def render_project(st, manager, api_keys, show_banner):
             if it.get("error"):
                 st.warning(f"예고 쇼츠 {k + 1} 을(를) 만들지 못했습니다: {it['error']}")
                 continue
-            loc = hz.ensure_local(api_keys, it, R.pf(state, folder, "trailer.mp4"))
+            loc = _src(api_keys, it, R.pf(state, folder, "trailer.mp4"))
             if loc:
                 st.video(loc)
             st.caption(f"{it.get('seconds', 0)}초 · 第{it.get('chapter', '')}章에서")
@@ -530,7 +544,7 @@ def render_project(st, manager, api_keys, show_banner):
                     st.rerun()
             _dl(st, api_keys, it, f"⬇ 예고 쇼츠 {k + 1} 내려받기", f"rd_tr{k}", "video/mp4", out_name(state, f"trailer{suf}", "mp4"))
             cv = it.get("cover") or {}
-            cvl = hz.ensure_local(api_keys, cv, R.pf(state, folder, "cover_1080x1920.jpg")) if (cv.get("local") or cv.get("r2_key")) else ""
+            cvl = _src(api_keys, cv, R.pf(state, folder, "cover_1080x1920.jpg")) if (cv.get("local") or cv.get("r2_key")) else ""
             if cvl:
                 c1, c2 = st.columns([1, 2])
                 c1.image(cvl, caption="쇼츠 표지 1080×1920")
