@@ -223,7 +223,9 @@ def _json_call(api_key: str, system: str, user: str, max_tokens: int = 8000) -> 
 
 def _text_call(api_key: str, system: str, user: str, max_tokens: int = 6000) -> str:
     from src.prompts import SCRIPT_MODEL, _text_of
-    resp = _claude(api_key).messages.create(model=SCRIPT_MODEL, max_tokens=max_tokens, system=system,
+    # 2026-12-11 비용: 집필 규칙(system)은 장마다 똑같다 → 프롬프트 캐싱. 5분 안에 다시 쓰면 그 부분 입력값이 약 1/10.
+    sys_blocks = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}] if system else system
+    resp = _claude(api_key).messages.create(model=SCRIPT_MODEL, max_tokens=max_tokens, system=sys_blocks,
                                             messages=[{"role": "user", "content": user}])
     return _text_of(resp).strip()
 
@@ -2062,8 +2064,9 @@ def _worker(job, state, keys, save_fn, made_titles):
     job["msg"], job["pct"] = f"완성 — {hz.fmt_time(fin['seconds'], True)} · {fin['bytes'] / 1e6:.0f}MB", 1.0
 
 
+BGM_SEC = 120
 MUSIC_TAIL = (" Instrumental only, no vocals, no drums. Quiet and intimate, it sits softly under a Japanese "
-              "voice-over, no sudden swells, gentle natural ending. About three minutes long.")
+              "voice-over, no sudden swells, gentle natural ending. About two minutes long.")
 MUSIC_FALLBACK = {
     "a": "Gentle cinematic solo piano with soft strings, nostalgic and tender, slow 66 BPM, warm evening mood.",
     "b": "Solo piano with a single cello, bittersweet and quietly hopeful, slow 62 BPM, the feeling after a long-kept secret is told.",
@@ -2071,7 +2074,7 @@ MUSIC_FALLBACK = {
 
 
 def _make_music(job, state, keys, save_fn):
-    """설계의 music.a / music.b 로 이 편 전용 배경음악 2곡 (각 3분). 실패한 곡은 건너뛴다 — 음악 없이도 합성은 된다."""
+    """설계의 music.a / music.b 로 이 편 전용 배경음악 2곡 (각 2분, 합성 때 반복 재생). 실패한 곡은 건너뛴다 — 음악 없이도 합성은 된다."""
     music = (state.get("plan") or {}).get("music") or {}
     bgm = state.setdefault("bgm", {})
     for kind in ("a", "b"):
@@ -2080,10 +2083,11 @@ def _make_music(job, state, keys, save_fn):
         if hz.ensure_local(keys, it, dest):
             continue
         it.pop("error", None)   # 지난번 실패한 곡은 이어서 만들기 때 다시 시도
-        _stage(job, state, save_fn, "music", 6, f"{'반전 전' if kind == 'a' else '반전 후'} 곡 만드는 중 (ElevenLabs Music 3분)")
+        _stage(job, state, save_fn, "music", 6, f"{'반전 전' if kind == 'a' else '반전 후'} 곡 만드는 중 (ElevenLabs Music 2분)")
         prompt = (music.get(kind) or MUSIC_FALLBACK[kind]).strip().rstrip(".") + "." + MUSIC_TAIL
         try:
-            hz._gen_elevenlabs(keys.get("ELEVENLABS_API_KEY", ""), prompt, 180, dest)
+            # 2026-12-11 비용: 3분 → 2분 (배경음은 합성 때 반복 재생되므로 길이가 줄어도 끊기지 않는다)
+            hz._gen_elevenlabs(keys.get("ELEVENLABS_API_KEY", ""), prompt, BGM_SEC, dest)
             it.update(local=dest, prompt=prompt, seconds=round(hz.duration(dest), 2),
                       r2_key=keep(keys, state, dest, f"bgm_{kind}.mp3", "audio/mpeg"))
         except Exception as e:
@@ -2335,14 +2339,23 @@ def _motion_one(state, keys, c, k, sc):
         ds_key = (keys.get("DROPSHOT_API_KEY") or "").strip()
         r2k = (sc.get("image") or {}).get("r2_key")
         if ds_key and r2k:
-            try:
-                from src import r2_store, video_dropshot
-                url = video_dropshot.generate_clip_url(ds_key, prompt, r2_store.download_link(keys, r2k, 3600),
-                                                       resolution=(keys.get("DROPSHOT_RES") or "1080p").strip())
-                mo["provider"] = "dropshot"
-            except Exception as e:
-                print(f"[rodoku] 제{c['no']}장 장면{k + 1} 드롭샷 실패 → Replicate: {e}", flush=True)
-                mo["dropshot_error"] = str(e)[:200]
+            from src import r2_store, video_dropshot
+            for ds_try in range(2):   # 2026-12-11: 일시적 오류(429·503 등)면 한 번 더
+                try:
+                    url = video_dropshot.generate_clip_url(ds_key, prompt, r2_store.download_link(keys, r2k, 3600),
+                                                           resolution=(keys.get("DROPSHOT_RES") or "1080p").strip())
+                    mo["provider"] = "dropshot"
+                    break
+                except Exception as e:
+                    print(f"[rodoku] 제{c['no']}장 장면{k + 1} 드롭샷 실패 {ds_try + 1}/2: {e}", flush=True)
+                    mo["dropshot_error"] = str(e)[:200]
+                    if not getattr(e, "retryable", False):
+                        break
+                    time.sleep(20)
+        # 2026-12-11 작가: Replicate 충전비를 줄인다 → 드롭샷 키가 있으면 Replicate 로 넘어가지 않고 정지 그림(움직이는 카메라)으로.
+        # 예전처럼 Replicate 로 넘기려면 Secrets 에 MOTION_REPLICATE_FALLBACK = "1"
+        if not url and ds_key and str(keys.get("MOTION_REPLICATE_FALLBACK") or "").strip() not in ("1", "true", "yes"):
+            raise RuntimeError(f"드롭샷 실패, Replicate 대체 안 함: {mo.get('dropshot_error') or 'R2 그림 없음'}")
         if not url:
             url = generate_single_clip_url(keys.get("REPLICATE_API_TOKEN", ""), prompt, image_url=img, prompt_optimizer=False)
             mo["provider"] = "replicate"
@@ -2535,13 +2548,35 @@ def cast_narration(keys: dict, ak: str, state: dict, c: dict, head: str, dest: s
     return dest
 
 
+def _motion_chapters(state) -> set:
+    """움직이는 컷을 넣을 장 번호 (기본 3개): 표지 장 · 반전 장 · 마지막 장. 겹치면 앞쪽 장으로 채운다.
+    개수는 state['motion_pick'] (0 이면 장마다 1컷, 예전 방식)."""
+    nos = [c["no"] for c in state.get("chapters") or []]
+    want = int(state.get("motion_pick", 3) or 0)
+    if not nos or want <= 0 or want >= len(nos):
+        return set(nos)
+    plan = state.get("plan") or {}
+    try:
+        turn = int(plan.get("turn_chapter") or 0)
+    except (TypeError, ValueError):
+        turn = 0
+    out = []
+    for n in [_cover_no(plan), turn, nos[-1]] + nos:
+        if n in nos and n not in out:
+            out.append(n)
+    return set(out[:want])
+
+
 def _make_motion(job, state, keys, save_fn):
     """그림 한 장 → MiniMax 6초 움직임 클립. state['motion_on'] 이 False 면 건너뛴다(Ken Burns)."""
     if state.get("motion_on") is False:
         return
     todo = []
     allm = bool(state.get("motion_all", False))    # 2026-11-24: 기본은 장마다 대표 장면 1컷만 (18컷 → 6컷, 약 $6 → $2)
+    pick = _motion_chapters(state) if not allm else None   # 2026-12-11: 다시 6컷 → 3컷 (표지·반전·마지막 장)
     for c in state["chapters"]:
+        if pick is not None and c["no"] not in pick:
+            continue
         for k, sc in enumerate([c] + list(c.get("extra") or [])):
             if k > 0 and not allm:
                 continue
@@ -2596,7 +2631,8 @@ def build_anime_loop(raw: str, out: str) -> str:
     return out
 
 
-MAX_IMAGE_TRIES = 3
+MAX_IMAGE_TRIES = 2   # 2026-12-11 비용: 3 → 2 (검수에 떨어지면 한 번만 다시 그린다)
+INSPECT_MODEL = "claude-haiku-4-5"   # 그림 검수 전용 (집필 모델보다 약 1/3 값). Secrets 의 INSPECT_MODEL 로 바꿀 수 있다
 INSPECT_SYSTEM = """You are the quality checker for illustrations in a Japanese narrated drama on YouTube.
 Look at the image and check ONLY these hard defects:
 1. anatomy: extra or missing arms, legs, fingers or eyes; fused or melted hands; a twisted or broken face
@@ -2609,6 +2645,11 @@ Look at the image and check ONLY these hard defects:
 Small stylistic differences are fine. Output JSON only: {"ok": true or false, "problems": ["short English description", ...]}"""
 
 
+def _inspect_model() -> str:
+    # Streamlit Cloud 는 Secrets 의 최상위 항목을 환경 변수로도 넣어 준다
+    return (os.environ.get("INSPECT_MODEL") or INSPECT_MODEL).strip()
+
+
 def inspect_image(api_key: str, path: str, ch: dict, plan: dict) -> dict:
     """Claude 가 그림을 보고 팔·손가락·눈 개수, 글자, 장면 불일치를 검사. 검사를 못 하면 통과로 본다."""
     import base64
@@ -2617,12 +2658,20 @@ def inspect_image(api_key: str, path: str, ch: dict, plan: dict) -> dict:
         with open(path, "rb") as f:
             data = base64.b64encode(f.read()).decode()
         scene = ch.get("image_prompt", "")
-        resp = _claude(api_key).messages.create(
-            model=SCRIPT_MODEL, max_tokens=400, system=INSPECT_SYSTEM,
-            messages=[{"role": "user", "content": [
-                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}},
-                {"type": "text", "text": f"Scene description: {scene}\nJSON only."}]}])
-        txt = _text_of(resp)
+        msgs = [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}},
+            {"type": "text", "text": f"Scene description: {scene}\nJSON only."}]}]
+        models = [m for m in dict.fromkeys([_inspect_model(), SCRIPT_MODEL]) if m]
+        txt = ""
+        for i, model in enumerate(models):   # 싼 검수 모델이 안 되면 집필 모델로 한 번 더
+            try:
+                resp = _claude(api_key).messages.create(model=model, max_tokens=400, system=INSPECT_SYSTEM, messages=msgs)
+                txt = _text_of(resp)
+                break
+            except Exception as e:
+                if i == len(models) - 1:
+                    raise
+                print(f"[rodoku] 그림 검수 {model} 실패 → {models[i + 1]}: {e}", flush=True)
         try:
             rv = _extract_json(txt)
         except Exception:
