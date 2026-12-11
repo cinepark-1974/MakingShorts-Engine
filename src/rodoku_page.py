@@ -208,6 +208,10 @@ def render_comp_project(st, manager, api_keys, show_banner):
                 st.code(pack["cover_text"], language=None)
             st.markdown("재생목록")
             st.code(pack.get("playlist") or R.playlist_for(state.get("plan") or {}), language=None)
+    if fin.get("seconds") and pack:
+        from src import youtube_page
+        youtube_page.render_upload_box(st, manager, api_keys, state, youtube_page.comp_items(state),
+                                       pack.get("playlist") or "")
 
 
 def _recover(st, manager, api_keys):
@@ -603,3 +607,7 @@ def render_project(st, manager, api_keys, show_banner):
                 st.code(pack["pinned_comment"], language=None)
             for k, v in R.UPLOAD_SETTINGS:
                 st.caption(f"{k} · {v}")
+    if pack and (state.get("final") or {}).get("seconds"):
+        from src import youtube_page
+        youtube_page.render_upload_box(st, manager, api_keys, state, youtube_page.rodoku_items(state),
+                                       pack.get("playlist") or R.playlist_for(state.get("plan") or {}))

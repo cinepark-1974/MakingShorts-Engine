@@ -539,6 +539,10 @@ def load_api_keys():
         "R2_BUCKET",
         "ELEVENLABS_VOICE_ID_JA",  # SceneStory 일본어 나레이션 (없으면 기본값 사용)
         "YOUTUBE_API_KEY",         # 터진 영상 찾기 (YouTube Data API v3, 공개 데이터)
+        "YOUTUBE_CLIENT_ID",       # 유튜브 직접 업로드 (OAuth 클라이언트 · docs/YOUTUBE_UPLOAD_SETUP.md)
+        "YOUTUBE_CLIENT_SECRET",
+        "YOUTUBE_REDIRECT_URI",    # 이 앱 주소 (구글 클라우드에 등록한 주소와 똑같이)
+        "YOUTUBE_REFRESH_TOKEN",   # 앱의 '구글 계정 연결'로 받는 값
         "OPENAI_API_KEY",          # 그림: GPT Image 2 (있으면 flux-dev 대신)
         "OPENAI_IMAGE_QUALITY",    # low / medium / high (기본 medium)
         "OPENAI_COVER_QUALITY",    # 표지 품질 (기본 high)
@@ -838,6 +842,14 @@ st.session_state["_last_channel"] = CHANNEL
 # API 키 체크
 # ─────────────────────────────────────────────────────────────────────────────
 api_keys = load_api_keys()
+
+# 구글 계정 연결(유튜브 업로드)에서 돌아온 순간이면 토큰 화면만 보여 준다
+try:
+    from src import youtube_page as _ytp
+    if _ytp.handle_connect_return(st, api_keys):
+        st.stop()
+except ImportError as _e:
+    print(f"[youtube] 업로드 모듈 로드 실패: {_e}", flush=True)
 
 # 서버가 재시작돼 멈춘 SceneStory 朗読ドラマ 편이 있으면, 앱이 다시 열릴 때 자동으로 이어 만든다 (버튼 없이)
 try:
